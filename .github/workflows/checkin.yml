@@ -1,0 +1,440 @@
+name: Auto Check-in Pro V4.1.1 - Authorized Test
+run-name: ${{ inputs.source == 'cloudflare' && format('Cloudflare check-in {0} {1}', inputs.plan_date, inputs.slot) || 'Auto Check-in manual test' }}
+
+# Cloudflare 通过 workflow_dispatch 传入调度信息。
+# 仅允许老师明确授权的独立测试表单和测试身份产生测试记录。
+# 定时任务默认执行无提交测试；授权提交需要启用测试开关。
+on:
+  workflow_dispatch:
+    inputs:
+      test_email:
+        description: '测试失败邮件（不访问网页）'
+        type: boolean
+        default: false
+      submit_test:
+        description: '手动授权提交测试（仅独立测试表单）'
+        type: boolean
+        default: false
+      source:
+        description: '触发来源（手动测试保持 manual）'
+        type: choice
+        options:
+          - manual
+          - cloudflare
+        default: manual
+      slot:
+        description: 'Cloudflare 时段（morning / evening）'
+        type: string
+        default: ''
+      plan_date:
+        description: 'Cloudflare 计划日期（北京时间 YYYY-MM-DD）'
+        type: string
+        default: ''
+      planned_at:
+        description: 'Cloudflare 计划触发时间（ISO UTC）'
+        type: string
+        default: ''
+      dispatched_at:
+        description: 'Cloudflare API 请求时间（ISO UTC）'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# 同一计划日期、时段的任务不并行运行；并非永久去重存储。
+concurrency:
+  group: checkin-v41-${{ inputs.source == 'cloudflare' && format('{0}-{1}', inputs.plan_date, inputs.slot) || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  NAME_PLACEHOLDER: '必填项，请输入'
+  ID_PLACEHOLDER: '请输入'
+  BUTTON_TEXT: '我来了'
+  # 只有授权测试环境才开启；复用已存好的 CHECKIN_* 测试资料。
+  TEST_SUBMIT_ENABLED: ${{ vars.TEST_SUBMIT_ENABLED }}
+  TEST_SUCCESS_TEXT: ${{ vars.TEST_SUCCESS_TEXT || '签到成功' }}
+  SUBMIT_REQUESTED: ${{ inputs.submit_test || (inputs.source == 'cloudflare' && vars.TEST_SUBMIT_ENABLED == 'true') }}
+  SMTP_HOST: 'smtp.qq.com'
+  SMTP_PORT: '465'
+  RUN_SOURCE: ${{ inputs.source }}
+  SLOT: ${{ inputs.slot }}
+  PLAN_DATE: ${{ inputs.plan_date }}
+  PLANNED_AT: ${{ inputs.planned_at }}
+  DISPATCHED_AT: ${{ inputs.dispatched_at }}
+
+jobs:
+  auto-checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Test Email
+        if: inputs.test_email == true
+        run: |
+          echo '模拟失败，测试邮件，不访问网页'
+          exit 1
+
+      - name: Validate Schedule
+        id: plan
+        run: |
+          python3 -u <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          TZ = ZoneInfo('Asia/Shanghai')
+          WINDOWS = {'morning': (480, 500), 'evening': (1170, 1230)}
+
+          def output(**values):
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+                  for key, value in values.items():
+                      print(f'{key}={value}', file=f)
+
+          def parse_timestamp(key):
+              try:
+                  value = datetime.fromisoformat(os.environ[key].replace('Z', '+00:00'))
+                  if value.tzinfo is None:
+                      raise ValueError()
+                  return value.astimezone(TZ)
+              except (KeyError, ValueError, OverflowError):
+                  raise RuntimeError(f'{key} 缺失或格式错误') from None
+
+          # 与已部署的 Cloudflare Worker FNV-1a 每日种子算法一致。
+          def seed_hash(seed):
+              value = 2166136261
+              for char in seed:
+                  value = ((value ^ ord(char)) * 16777619) & 0xffffffff
+              return value
+
+          def main(now=None):
+              now = now or datetime.now(TZ)
+              source = os.getenv('RUN_SOURCE', 'manual')
+              print('触发类型: workflow_dispatch')
+              print('调度来源:', source if source in ('manual', 'cloudflare') else 'unknown')
+              print('当前北京时间:', now.isoformat())
+              print('当前UTC时间:', now.astimezone(timezone.utc).isoformat())
+              print('运行尝试编号:', os.getenv('GITHUB_RUN_ATTEMPT', '1'))
+              if os.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch':
+                  raise RuntimeError('仅允许 workflow_dispatch 触发')
+              if source == 'manual':
+                  output(run='true', mode='manual', start='', end='')
+                  print('手动测试；是否提交由授权测试开关和 submit_test 决定')
+                  return
+              if source != 'cloudflare':
+                  raise RuntimeError('未知调度来源')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('定时测试禁止直接重新运行')
+              slot = os.getenv('SLOT', '')
+              if slot not in WINDOWS:
+                  raise RuntimeError('缺少有效时段')
+              planned = parse_timestamp('PLANNED_AT')
+              dispatched = parse_timestamp('DISPATCHED_AT')
+              if planned.date().isoformat() != os.getenv('PLAN_DATE'):
+                  raise RuntimeError('计划日期与触发时间不一致')
+              if planned.weekday() >= 5:
+                  raise RuntimeError('周末不执行定时测试')
+              start_minute, end_minute = WINDOWS[slot]
+              midnight = planned.replace(hour=0, minute=0, second=0, microsecond=0)
+              start = midnight + timedelta(minutes=start_minute)
+              end = midnight + timedelta(minutes=end_minute)
+              seed = f'{planned.date().isoformat()}-{slot}'
+              target = start_minute + seed_hash(seed) % (end_minute - start_minute - 3)
+              if planned.hour * 60 + planned.minute != target:
+                  raise RuntimeError('Cloudflare 计划分钟与随机种子计算不一致')
+              if not start <= planned < end or not start <= dispatched < end:
+                  raise RuntimeError('Cloudflare 触发时间不在测试窗口内')
+              if (dispatched - planned).total_seconds() < -30:
+                  raise RuntimeError('API 请求时间早于计划触发时间')
+              delay = (now - dispatched).total_seconds()
+              if delay < -30:
+                  raise RuntimeError('GitHub 和 Cloudflare 时间异常')
+              print('任务类型:', slot)
+              print('计划日期:', planned.date())
+              print('每日随机种子:', seed)
+              print('Cloudflare 计划时间:', planned.isoformat())
+              print('Cloudflare API 请求时间:', dispatched.isoformat())
+              print('Cloudflare 调度延迟（秒）:', round((dispatched-planned).total_seconds(), 3))
+              print('GitHub 触发至规划步骤开始耗时（秒）:', round(max(0, delay), 3))
+              print('时间窗口开始:', start.isoformat())
+              print('时间窗口结束:', end.isoformat())
+              if not start <= now < end:
+                  print('MISSED：已错过测试窗口，不安装浏览器，不访问网页')
+                  raise RuntimeError('任务过期')
+              output(run='true', mode=slot, start=start.isoformat(), end=end.isoformat())
+              print('调度验证通过，进入授权测试；无需等待')
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+      - name: Check Configuration
+        if: steps.plan.outputs.run == 'true'
+        env:
+          CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
+          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
+          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
+          LATITUDE: ${{ secrets.LATITUDE }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
+          ACCURACY: ${{ secrets.ACCURACY }}
+        run: |
+          python3 -u <<'PY'
+          import math
+          import os
+          from urllib.parse import urlsplit
+
+          submit = os.getenv('SUBMIT_REQUESTED', '').lower() == 'true'
+          if submit:
+              if os.getenv('TEST_SUBMIT_ENABLED', '').lower() != 'true':
+                  raise RuntimeError('未启用独立测试表单授权提交')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('禁止直接重新执行可能已提交的任务')
+              keys = ('CHECKIN_URL', 'CHECKIN_NAME', 'CHECKIN_ID',
+                      'LATITUDE', 'LONGITUDE', 'ACCURACY', 'TEST_SUCCESS_TEXT')
+          else:
+              keys = ('CHECKIN_URL', 'LATITUDE', 'LONGITUDE', 'ACCURACY')
+          missing = [key for key in keys if not os.getenv(key, '').strip()]
+          if missing:
+              raise RuntimeError('缺少Secrets: ' + ', '.join(missing))
+          try:
+              url = urlsplit(os.environ['CHECKIN_URL'])
+              lat, lon, accuracy = (float(os.environ[k]) for k in ('LATITUDE', 'LONGITUDE', 'ACCURACY'))
+              if not (
+                  url.scheme == 'https' and url.hostname and not url.username and not url.password and
+                  all(math.isfinite(v) for v in (lat, lon, accuracy)) and
+                  -90 <= lat <= 90 and -180 <= lon <= 180 and accuracy >= 0
+              ):
+                  raise ValueError()
+          except (ValueError, OverflowError):
+              raise RuntimeError('测试网址或坐标配置格式错误') from None
+          print('必要配置检查通过（不输出配置值）；模式：' + ('授权提交测试' if submit else '无提交测试'))
+          PY
+
+      - name: Setup Python
+        if: steps.plan.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright
+        if: steps.plan.outputs.run == 'true'
+        timeout-minutes: 6
+        env:
+          WINDOW_END: ${{ steps.plan.outputs.end }}
+        run: |
+          python -u - <<'PY'
+          import os
+          from datetime import datetime
+          end = os.getenv('WINDOW_END', '')
+          if end and datetime.now().astimezone() >= datetime.fromisoformat(end):
+              raise RuntimeError('测试窗口已结束，取消浏览器安装')
+          PY
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Browser Test and Confirm
+        if: steps.plan.outputs.run == 'true'
+        timeout-minutes: 4
+        env:
+          CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
+          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
+          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
+          LATITUDE: ${{ secrets.LATITUDE }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
+          ACCURACY: ${{ secrets.ACCURACY }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          START: ${{ steps.plan.outputs.start }}
+          END: ${{ steps.plan.outputs.end }}
+        run: |
+          python -u <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from playwright.sync_api import sync_playwright, expect
+          from urllib.parse import urlsplit
+
+          tz = ZoneInfo('Asia/Shanghai')
+          manual = os.environ['MODE'] == 'manual'
+          start = None if manual else datetime.fromisoformat(os.environ['START'])
+          end = None if manual else datetime.fromisoformat(os.environ['END'])
+
+          submit = os.getenv('SUBMIT_REQUESTED', '').lower() == 'true'
+          if submit:
+              if os.getenv('TEST_SUBMIT_ENABLED', '').lower() != 'true':
+                  raise RuntimeError('未启用独立测试表单授权提交')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('禁止直接重新执行可能已提交的任务')
+              # 复用旧版 Secrets 中老师授权的测试表单及测试身份。
+              test_url = os.environ['CHECKIN_URL']
+              name = os.environ['CHECKIN_NAME']
+              employee_id = os.environ['CHECKIN_ID']
+              success_text = os.environ['TEST_SUCCESS_TEXT']
+          else:
+              test_url = os.environ['CHECKIN_URL']
+              name, employee_id = 'a', 'b'
+
+          def origin(url):
+              u = urlsplit(url)
+              return u.scheme, u.hostname, u.port or 443
+
+          clicked = False
+          lat = float(os.environ['LATITUDE'])
+          lon = float(os.environ['LONGITUDE'])
+          accuracy = float(os.environ['ACCURACY'])
+
+          def log(message):
+              print(f'[{datetime.now(tz):%Y-%m-%d %H:%M:%S}] {message}', flush=True)
+
+          def budget(limit_ms=60000):
+              if manual:
+                  return limit_ms
+              now = datetime.now(tz)
+              if not start <= now < end:
+                  raise RuntimeError('已超出测试时间窗口')
+              remaining = int((end - now).total_seconds() * 1000)
+              if remaining <= 0:
+                  raise RuntimeError('已超出测试时间窗口')
+              return min(limit_ms, remaining)
+
+          stage = '安装完成后时间校验'
+          try:
+              budget()
+              stage = '启动浏览器'
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True, timeout=budget(30000))
+                  try:
+                      context = browser.new_context(
+                          geolocation={'latitude': lat, 'longitude': lon, 'accuracy': accuracy},
+                          permissions=['geolocation'], locale='zh-CN',
+                          timezone_id='Asia/Shanghai', viewport={'width': 1280, 'height': 900}
+                      )
+                      page = context.new_page()
+                      page.set_default_timeout(60000)
+
+                      stage = '打开测试网页'
+                      response = page.goto(test_url, wait_until='domcontentloaded',
+                                           timeout=budget())
+                      if response is None or response.status >= 400:
+                          raise RuntimeError('网页响应异常')
+                      log(f'HTTP状态码：{response.status}')
+                      if submit and origin(page.url) != origin(test_url):
+                          raise RuntimeError('测试表单发生跨站跳转；请使用授权测试表单的最终URL')
+
+                      stage = '识别姓名输入框'
+                      name_input = page.get_by_placeholder(os.environ['NAME_PLACEHOLDER'], exact=True)
+                      expect(name_input).to_be_visible(timeout=budget())
+                      expect(name_input).to_have_count(1, timeout=budget(5000))
+
+                      stage = '识别工号输入框'
+                      id_input = page.get_by_placeholder(os.environ['ID_PLACEHOLDER'], exact=True)
+                      expect(id_input).to_be_visible(timeout=budget())
+                      expect(id_input).to_have_count(1, timeout=budget(5000))
+                      log('动态表单识别通过')
+
+                      stage = '浏览器模拟定位验证'
+                      position = page.evaluate('''(timeout) => new Promise((resolve, reject) => {
+                          navigator.geolocation.getCurrentPosition(p => resolve({
+                              latitude: p.coords.latitude, longitude: p.coords.longitude,
+                              accuracy: p.coords.accuracy
+                          }), () => reject(new Error('geolocation failed')), {timeout});
+                      })''', budget(10000))
+                      if any(abs(position[k] - v) > 1e-6 for k, v in (
+                          ('latitude', lat), ('longitude', lon), ('accuracy', accuracy)
+                      )):
+                          raise RuntimeError('模拟定位不一致')
+                      log('浏览器模拟定位验证通过（不输出坐标）')
+
+                      stage = '填写测试姓名'
+                      name_input.fill(name, timeout=budget(10000))
+                      expect(name_input).to_have_value(name, timeout=budget(5000))
+                      stage = '填写测试工号'
+                      id_input.fill(employee_id, timeout=budget(10000))
+                      expect(id_input).to_have_value(employee_id, timeout=budget(5000))
+                      log('表单填写验证通过（不输出测试身份）')
+
+                      stage = '识别按钮'
+                      button = page.get_by_role('button', name=os.environ['BUTTON_TEXT'], exact=True)
+                      expect(button).to_be_visible(timeout=budget())
+                      expect(button).to_have_count(1, timeout=budget(5000))
+
+                      stage = '按钮可操作性测试'
+                      button.click(trial=True, timeout=budget(10000))
+                      budget()
+                      if not submit:
+                          log('DRY_RUN_PASSED：无提交测试通过；未执行提交按钮点击')
+                      else:
+                          stage = '提交前确认'
+                          if origin(page.url) != origin(test_url):
+                              raise RuntimeError('当前页面不属于授权测试站点')
+                          confirmation = page.get_by_text(success_text, exact=True)
+                          # 必须是此次提交产生的新成功提示；已有提示时不点击。
+                          expect(confirmation).not_to_be_visible(timeout=budget(3000))
+                          stage = '授权测试提交'
+                          budget()
+                          clicked = True
+                          button.click(timeout=budget(10000))
+                          stage = '等待本次提交确认'
+                          expect(confirmation).to_be_visible(timeout=budget(20000))
+                          log('TEST_SUBMIT_CONFIRMED：观察到本次测试提交成功提示')
+                  finally:
+                      browser.close()
+          except Exception as exc:
+              # 不输出可能含网址、表单内容或个人信息的原始异常。
+              log(f'FAILED：{stage}；异常类型：{type(exc).__name__}')
+              if clicked:
+                  log('SUBMIT_UNCONFIRMED：请求可能已发送，请先核对测试后台；禁止盲目重试')
+              raise RuntimeError(f'{stage}失败') from None
+          PY
+
+  notify-failure:
+    needs: auto-checkin
+    if: ${{ always() && (needs.auto-checkin.result == 'failure' || needs.auto-checkin.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send Failure Email
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          JOB_RESULT: ${{ needs.auto-checkin.result }}
+        run: |
+          python3 -u <<'PY'
+          import os
+          import ssl
+          import smtplib
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from email.message import EmailMessage
+
+          required = ('SMTP_USER', 'MAIL_TO', 'SMTP_PASSWORD')
+          missing = [name for name in required if not os.getenv(name, '').strip()]
+          if missing:
+              raise RuntimeError('缺少邮件Secrets: ' + ', '.join(missing))
+          source = os.getenv('RUN_SOURCE', '')
+          label = (
+              {'morning': '上午定时测试', 'evening': '晚上定时测试'}.get(
+                  os.getenv('SLOT', ''), '未知时段')
+              if source == 'cloudflare' else '手动测试'
+          )
+          now = datetime.now(ZoneInfo('Asia/Shanghai'))
+          url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          msg = EmailMessage()
+          msg['Subject'] = f'【自动化测试异常】{label}失败'
+          msg['From'] = os.environ['SMTP_USER']
+          msg['To'] = os.environ['MAIL_TO']
+          msg.set_content(
+              'Auto Check-in Pro V4.1.1 - Authorized Test\n'
+              f'北京时间：{now:%Y-%m-%d %H:%M:%S}\n'
+              f'任务：{label}\n'
+              f'状态：{os.getenv("JOB_RESULT")}，未确认测试成功；如已尝试提交，请先核对测试后台，不要直接重跑。\n'
+              f'运行日志：{url}'
+          )
+          try:
+              with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], int(os.environ['SMTP_PORT']),
+                                   timeout=30, context=ssl.create_default_context()) as server:
+                  server.login(os.environ['SMTP_USER'], os.environ['SMTP_PASSWORD'])
+                  server.send_message(msg)
+          except Exception as exc:
+              raise RuntimeError(f'邮件发送失败：{type(exc).__name__}') from None
+          print('失败报警邮件发送成功')
+          PY
